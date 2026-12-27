@@ -43,6 +43,7 @@ esac
 echo "=== Building AppImage for $ARCH ==="
 
 PROJECT_ROOT="$(cd "$(dirname "$0")" && pwd)"
+source "${PROJECT_ROOT}/scripts/appimage-libraries.sh"
 BUILD_DIR="${PROJECT_ROOT}/build-appimage-${ARCH}"
 APPDIR="${BUILD_DIR}/AppDir"
 DIST_DIR="${PROJECT_ROOT}/dist"
@@ -145,118 +146,66 @@ echo "[3/8] Collecting shared libraries (fat bundle)..."
 # makes the AppImage larger but avoids SONAME mismatches between distros
 # (e.g. libjpeg.so.62 vs libjpeg.so.8) and missing GUI libraries on minimal
 # hosts.
-copy_needed_libs() {
-  local binary="$1"
-  local needed
-  needed=$(${GNU_ARCH}-linux-gnu-readelf -d "$binary" 2>/dev/null \
-    | grep 'NEEDED' | sed 's/.*\[\(.*\)\].*/\1/' || true)
+TARGET_LIB_ROOTS=(
+  "/usr/lib/${GNU_ARCH}-linux-gnu"
+  "/usr/${GNU_ARCH}-linux-gnu/lib"
+  "/usr/local/lib/${GNU_ARCH}-linux-gnu"
+)
+if [ "$ARCH" = "riscv64" ] && [ -n "${RISCV_EXTRACT:-}" ]; then
+  TARGET_LIB_ROOTS+=("${RISCV_EXTRACT}/usr/lib/${GNU_ARCH}-linux-gnu")
+fi
 
-  for lib in $needed; do
-    # Keep only the bare-minimum host-provided runtime out of the bundle.
-    case "$lib" in
-      libc.so*|libpthread.so*|libdl.so*|librt.so*|libm.so*|ld-linux*.so*|ld64.so*|linux-vdso.so*)
-        continue
-        ;;
-    esac
-
-    # Avoid copying the same library repeatedly.
-    if [ -f "${APPDIR}/usr/lib/${lib}" ]; then
-      continue
-    fi
-
-    local found=0
-    # Search the standard multiarch directories and a few common subdirs
-    # (e.g. pulseaudio) where distros place helper libraries.
-    for prefix in "/usr/lib/${GNU_ARCH}-linux-gnu" "/usr/${GNU_ARCH}-linux-gnu/lib" "/usr/local/lib/${GNU_ARCH}-linux-gnu"; do
-      for subdir in "" "pulseaudio"; do
-        local search_dir="$prefix"
-        if [ -n "$subdir" ]; then
-          search_dir="${prefix}/${subdir}"
-        fi
-        if [ -f "${search_dir}/${lib}" ]; then
-          cp -L "${search_dir}/${lib}" "${APPDIR}/usr/lib/"
-          found=1
-          break 2
-        fi
-      done
-    done
-
-    # Fallback to riscv extract directory (and its subdirectories)
-    if [ "$found" = "0" ]; then
-      local riscv_root="${BUILD_DIR}/riscv-extract/usr/lib/${GNU_ARCH}-linux-gnu"
-      if [ -d "$riscv_root" ]; then
-        local riscv_match
-        riscv_match="$(find "$riscv_root" -name "$lib" -type f 2>/dev/null | head -n1)"
-        if [ -n "$riscv_match" ]; then
-          cp -L "$riscv_match" "${APPDIR}/usr/lib/"
-          found=1
-        fi
-      fi
-    fi
-
-    if [ "$found" = "0" ]; then
-      echo "      WARNING: $lib not found for $ARCH (required by $binary)"
-    fi
-  done
-}
-
-copy_needed_libs "${APPDIR}/usr/bin/gozik"
-copy_needed_libs "${APPDIR}/usr/bin/ffmpeg"
-
-# Resolve indirect dependencies. Iterate until no new libraries appear.
-prev_count=-1
-while true; do
-  new_count=0
-  for lib in "${APPDIR}/usr/lib/"*.so*; do
-    [ -f "$lib" ] || continue
-    copy_needed_libs "$lib"
-  done
-  new_count=$(find "${APPDIR}/usr/lib" -type f | wc -l)
-  if [ "$prev_count" -eq "$new_count" ]; then
-    break
-  fi
-  prev_count=$new_count
-done
+appimage_collect_libs "${APPDIR}/usr/lib" "${TARGET_LIB_ROOTS[@]}" -- \
+  "${APPDIR}/usr/bin/gozik" "${APPDIR}/usr/bin/ffmpeg"
 
 # ---------------------------------------------------------------------------
 # 4. Bundle gdk-pixbuf image loaders
 # ---------------------------------------------------------------------------
 echo "[4/8] Bundling gdk-pixbuf image loaders..."
 
-HOST_GDK_PIXBUF_ROOT="/usr/lib/${GNU_ARCH}-linux-gnu/gdk-pixbuf-2.0"
 GDK_PIXBUF_VERSION_DIR=""
-if [ -d "$HOST_GDK_PIXBUF_ROOT" ]; then
-  GDK_PIXBUF_VERSION_DIR="$(find "$HOST_GDK_PIXBUF_ROOT" -maxdepth 1 -type d -name '2.*' | head -n1)"
+for lib_root in "${TARGET_LIB_ROOTS[@]}"; do
+  candidate_root="${lib_root}/gdk-pixbuf-2.0"
+  [ -d "$candidate_root" ] || continue
+  GDK_PIXBUF_VERSION_DIR="$(find "$candidate_root" -maxdepth 1 -type d -name '2.*' | sort | head -n 1)"
+  if [ -n "$GDK_PIXBUF_VERSION_DIR" ]; then
+    break
+  fi
+done
+
+if [ -z "$GDK_PIXBUF_VERSION_DIR" ] || [ ! -d "${GDK_PIXBUF_VERSION_DIR}/loaders" ]; then
+  echo "ERROR: gdk-pixbuf loaders not found in target library roots for $ARCH:" >&2
+  printf '       %s\n' "${TARGET_LIB_ROOTS[@]}" >&2
+  exit 1
 fi
 
-if [ -n "$GDK_PIXBUF_VERSION_DIR" ] && [ -d "${GDK_PIXBUF_VERSION_DIR}/loaders" ]; then
-  APPDIR_GDK_PIXBUF="${APPDIR}/usr/lib/gdk-pixbuf-2.0/$(basename "$GDK_PIXBUF_VERSION_DIR")"
-  mkdir -p "${APPDIR_GDK_PIXBUF}/loaders"
-  cp -L "${GDK_PIXBUF_VERSION_DIR}/loaders/"*.so "${APPDIR_GDK_PIXBUF}/loaders/"
+APPDIR_GDK_PIXBUF="${APPDIR}/usr/lib/gdk-pixbuf-2.0/$(basename "$GDK_PIXBUF_VERSION_DIR")"
+mkdir -p "${APPDIR_GDK_PIXBUF}/loaders"
+cp -L "${GDK_PIXBUF_VERSION_DIR}/loaders/"*.so "${APPDIR_GDK_PIXBUF}/loaders/"
 
-  # Bring in the loader dependencies as well.
-  for loader in "${APPDIR_GDK_PIXBUF}/loaders/"*.so; do
-    [ -f "$loader" ] || continue
-    copy_needed_libs "$loader"
-  done
+appimage_collect_libs "${APPDIR}/usr/lib" "${TARGET_LIB_ROOTS[@]}" -- \
+  "${APPDIR_GDK_PIXBUF}/loaders/"*.so
 
-  # Regenerate loaders.cache. The query tools emit absolute paths when given
-  # absolute arguments; rewrite them to be relative to the cache file so the
-  # AppImage mounts work regardless of the host layout.
-  APPDIR_LOADERS_CACHE="${APPDIR_GDK_PIXBUF}/loaders.cache"
-  if command -v "${GNU_ARCH}-linux-gnu-gdk-pixbuf-query-loaders" >/dev/null 2>&1; then
-    "${GNU_ARCH}-linux-gnu-gdk-pixbuf-query-loaders" \
-      "${APPDIR_GDK_PIXBUF}/loaders/"*.so > "$APPDIR_LOADERS_CACHE"
-  elif command -v gdk-pixbuf-query-loaders >/dev/null 2>&1; then
-    gdk-pixbuf-query-loaders \
-      "${APPDIR_GDK_PIXBUF}/loaders/"*.so > "$APPDIR_LOADERS_CACHE"
-  elif [ -f "${GDK_PIXBUF_VERSION_DIR}/loaders.cache" ]; then
-    cp "${GDK_PIXBUF_VERSION_DIR}/loaders.cache" "$APPDIR_LOADERS_CACHE"
-  fi
+APPDIR_LOADERS_CACHE="${APPDIR_GDK_PIXBUF}/loaders.cache"
+query_loaders=""
+if command -v "${GNU_ARCH}-linux-gnu-gdk-pixbuf-query-loaders" >/dev/null 2>&1; then
+  query_loaders="${GNU_ARCH}-linux-gnu-gdk-pixbuf-query-loaders"
+elif [ "$DEB_ARCH" = "$(dpkg --print-architecture 2>/dev/null || true)" ] && command -v gdk-pixbuf-query-loaders >/dev/null 2>&1; then
+  query_loaders="gdk-pixbuf-query-loaders"
+fi
 
-  if [ -f "$APPDIR_LOADERS_CACHE" ]; then
-    sed -i "s|\"${APPDIR_GDK_PIXBUF}/|\"|g; s|\"${GDK_PIXBUF_VERSION_DIR}/|\"|g" "$APPDIR_LOADERS_CACHE"
-  fi
+if [ -n "$query_loaders" ] && "$query_loaders" \
+    "${APPDIR_GDK_PIXBUF}/loaders/"*.so > "$APPDIR_LOADERS_CACHE" 2>/dev/null; then
+  :
+elif [ -f "${GDK_PIXBUF_VERSION_DIR}/loaders.cache" ]; then
+  cp "${GDK_PIXBUF_VERSION_DIR}/loaders.cache" "$APPDIR_LOADERS_CACHE"
+else
+  echo "ERROR: unable to generate loaders.cache for $ARCH" >&2
+  exit 1
+fi
+
+if [ -f "$APPDIR_LOADERS_CACHE" ]; then
+  sed -i "s|\"${APPDIR_GDK_PIXBUF}/|\"|g; s|\"${GDK_PIXBUF_VERSION_DIR}/|\"|g" "$APPDIR_LOADERS_CACHE"
 fi
 
 # ---------------------------------------------------------------------------
@@ -309,6 +258,10 @@ fi
 exec "${HERE}/usr/bin/gozik" "$@"
 EOF
 chmod +x "${APPDIR}/AppRun"
+appimage_require_jpeg "${APPDIR}/usr/lib" "${APPDIR}/usr/bin/gozik" "${APPDIR}/usr/bin/ffmpeg" "${APPDIR_GDK_PIXBUF}/loaders/"*.so
+appimage_verify_closed "${APPDIR}/usr/lib" \
+  "${APPDIR}/usr/bin/gozik" "${APPDIR}/usr/bin/ffmpeg" \
+  "${APPDIR_GDK_PIXBUF}/loaders/"*.so
 
 # ---------------------------------------------------------------------------
 # 7. Create SquashFS image
